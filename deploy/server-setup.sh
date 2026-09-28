@@ -12,10 +12,11 @@
 #     ONLY after Section 5's check (a fresh `ssh deploy@…` from your laptop)
 #     has succeeded — otherwise you lock yourself out of the box.
 #
-# Before starting: create the DNS A record
+# Before starting: create DNS A records
 #     car-proxy.berrydev.co.uk -> 178.128.168.63
-# It must resolve before the first `docker compose up`, or Caddy cannot pass
-# the Let's Encrypt challenge.
+#     flight.berrydev.co.uk    -> 178.128.168.63
+# The host-managed reverse proxy must be configured for both hostnames before
+# the first `docker compose up`.
 
 set -euo pipefail
 
@@ -28,8 +29,8 @@ PUBKEY_SOURCE="/root/.ssh/authorized_keys"
 
 
 echo "### 1. Firewall — allow SSH/HTTP/HTTPS, deny everything else inbound"
-# 22 stays open throughout; 80/443 are for Caddy (80 also serves the ACME
-# challenge). This section is safe: it explicitly allows SSH before enabling.
+# 22 stays open throughout; 80/443 are for the host-managed reverse proxy.
+# This section is safe: it explicitly allows SSH before enabling.
 ufw allow 22/tcp
 ufw allow 80/tcp
 ufw allow 443/tcp

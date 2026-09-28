@@ -1,46 +1,22 @@
-# Production stack for car-proxy.berrydev.co.uk — see deploy/README.md.
+# Production stack for car-proxy.berrydev.co.uk and flight.berrydev.co.uk — see
+# deploy/README.md. TLS and routing are provided by a reverse proxy managed
+# separately on the host, which reaches proxy:8000 over connect-remote_default.
 #
 # Deploy (on the VPS, from the repo root):
 #   git pull
 #   GIT_COMMIT=$(git rev-parse --short HEAD) docker compose up -d --build
 
 services:
-  caddy:
-    image: caddy:2
-    restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      # Static site webroots, served by the site blocks in deploy/Caddyfile
-      # (beriscope.co.uk, ableshow.app, transit.berrydev.co.uk). Content is
-      # rsynced into these host directories; only a mount change needs a
-      # container recreate. COMMITTED DELIBERATELY: these lived as local-only
-      # edits until 2026-08-20, when a compose edit for the flight work
-      # silently dropped them and took all three sites down for four weeks.
-      - /home/deploy/beriscope-site:/srv/beriscope:ro
-      - /home/deploy/ableshow-site:/srv/ableshow:ro
-      - /home/deploy/london-transit-hud-site:/srv/transit:ro
-      # Caddy config fragments holding credentials, kept OUT of this repo
-      # (this repo is public). Currently the ableshow /stats basic_auth block.
-      - /home/deploy/caddy-secrets:/etc/caddy/secrets:ro
-      # Certificates and ACME account state — must persist across restarts
-      # or Let's Encrypt gets re-asked for certs (and will rate-limit).
-      - caddy-data:/data
-      - caddy-config:/config
-    depends_on:
-      - proxy
-
   proxy:
     build:
       context: ./backend
       args:
         GIT_COMMIT: ${GIT_COMMIT:-unknown}
     restart: unless-stopped
-    # Deliberately no ports: — the proxy is reachable only from Caddy over
-    # the internal compose network. TLS terminates at Caddy; credentials in
-    # request bodies never traverse the host un-encrypted.
+    # Deliberately no published ports: the host-managed reverse proxy reaches
+    # this container by name over the internal connect-remote_default network.
+    # TLS terminates at that external proxy; credentials in request bodies
+    # never traverse the host un-encrypted.
     environment:
       # Field-shape capture (names + types only, never values — see
       # backend/app/shape_capture.py and PRIVACY.md). The volume is the only
@@ -73,6 +49,4 @@ services:
       - proxy-shapes:/data
 
 volumes:
-  caddy-data:
-  caddy-config:
   proxy-shapes:

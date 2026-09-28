@@ -9,7 +9,7 @@ Vehicle access goes through [`hyundai_kia_connect_api`](https://github.com/Hyund
 ```
 glasses-app/   EvenHub G2 web app (Vite + TS + @evenrealities/even_hub_sdk)
 backend/       FastAPI relay proxy, hosted at car-proxy.berrydev.co.uk
-deploy/        VPS deployment: compose stack, Caddyfile, server runbook
+deploy/        VPS deployment: compose stack, host-proxy runbook
 ```
 
 You sign in with your Connected Services account **in the app's phone
@@ -116,9 +116,9 @@ touching commands. `hyundai_kia_connect_api` is pinned; see the comment in
 
 ### Deployment
 
-The production stack (Caddy + proxy via Docker Compose) and the full VPS
-runbook live in [deploy/README.md](deploy/README.md). Short version, on the
-server:
+The production stack (proxy via Docker Compose, behind a separately managed
+host reverse proxy) and the full VPS runbook live in [deploy/README.md](deploy/README.md).
+Short version, on the server:
 
 ```bash
 git pull

@@ -1,13 +1,14 @@
 # Deploying the hosted proxy
 
-The proxy serves all users at `https://car-proxy.berrydev.co.uk` — a
-DigitalOcean VPS (Ubuntu 24.04, 178.128.168.63) running two containers via
-Docker Compose:
+The proxy serves users at `https://car-proxy.berrydev.co.uk` and
+`https://flight.berrydev.co.uk` — a DigitalOcean VPS (Ubuntu 24.04,
+178.128.168.63) running one container via Docker Compose:
 
-- **caddy** — terminates TLS (auto-HTTPS via Let's Encrypt), reverse-proxies
-  to the app. Ports 80/443. Access logs disabled ([Caddyfile](Caddyfile)).
-- **proxy** — the FastAPI app. No published ports; reachable only from Caddy
-  on the internal compose network.
+- **proxy** — the FastAPI app. No published ports; reachable as `proxy:8000`
+  from the host's separately managed reverse proxy over the existing
+  `connect-remote_default` network. That host proxy terminates TLS and forwards
+  both hostnames to the container. It MUST keep access logs disabled for these
+  two hostnames because request bodies carry credentials.
 
 The proxy is stateless for user data (see `/DECISIONS-LOG.md`): no database,
 no credentials at rest. Restarts and redeploys lose nothing but the in-memory
@@ -29,8 +30,10 @@ curl -s -H "X-Debug-Token: $SHAPES_DEBUG_TOKEN" \
 
 ## One-time server setup
 
-1. Create the DNS A record `car-proxy.berrydev.co.uk → 178.128.168.63` and
-   wait for it to resolve (Let's Encrypt needs it on first start).
+1. Create DNS A records for `car-proxy.berrydev.co.uk` and
+   `flight.berrydev.co.uk` pointing to `178.128.168.63`, and configure the
+   separately managed host reverse proxy to terminate TLS and forward both
+   hostnames to `proxy:8000` on `connect-remote_default`.
 2. SSH in as root and work through [server-setup.sh](server-setup.sh)
    **section by section** — it sets up the firewall, unattended upgrades,
    Docker, and the `deploy` user, then (commented out, run last, only after
@@ -53,8 +56,7 @@ curl https://car-proxy.berrydev.co.uk/healthz
 # {"ok":true,"commit":"<sha>"}   <- sha matches what you just deployed
 ```
 
-First `curl` after start can take a few seconds while Caddy finishes the
-ACME handshake.
+The host-managed reverse proxy must be ready before the first request.
 
 ## Deploying an update
 
@@ -66,9 +68,13 @@ GIT_COMMIT=$(git rev-parse --short HEAD) docker compose up -d --build
 curl -s https://car-proxy.berrydev.co.uk/healthz   # confirm the new sha
 ```
 
-`docker compose up -d --build` rebuilds the proxy image and replaces only the
-containers whose configuration changed; Caddy stays up (and keeps its certs —
-they live in the `caddy-data` volume) unless the Caddyfile changed.
+`docker compose up -d --build` rebuilds and replaces the proxy container.
+Keep the `connect-remote_default` network: it is created by this compose
+project and is used by the host-managed reverse proxy. Do not run
+`docker compose down` here while other containers are attached, because it
+will fail and the network must remain available. After the host proxy has
+migrated, run `docker compose up -d --remove-orphans` once to remove the old
+Caddy container from this stack.
 
 There is a brief (~seconds) proxy outage while the container swaps. Clients
 retry, and the session cache being dropped only costs each user one fresh
@@ -78,7 +84,6 @@ login.
 
 ```sh
 docker compose logs -f proxy    # method/path/status/latency lines only
-docker compose logs -f caddy    # cert lifecycle etc. — no access logs
 docker compose ps               # health status ("healthy" = /healthz OK)
 docker compose restart proxy    # drops session cache; users just re-login
 ```

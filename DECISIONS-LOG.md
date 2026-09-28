@@ -302,5 +302,12 @@ locally on the phone.
 - Render deployment (`render.yaml`, cold-start wake logic in the app) is
   removed. Transient EU-endpoint login-rejection retries stay — that is a
   Hyundai/Kia platform quirk, not a Render one.
-- Hosting: a Linux VPS running Docker Compose (Caddy for TLS + the FastAPI
-  proxy, internal-only). See `deploy/README.md`.
+- Hosting: a Linux VPS running Docker Compose (the FastAPI proxy, internal-only)
+  behind a separately managed host reverse proxy for TLS. See `deploy/README.md`.
+
+## 2026-09-28 — Host-managed reverse proxy
+
+Caddy moved out of this repository to a host-managed reverse proxy so this
+repository contains only this project. The external proxy terminates TLS for
+`car-proxy.berrydev.co.uk` and `flight.berrydev.co.uk` and forwards to the
+internal `proxy:8000` container over `connect-remote_default`.
