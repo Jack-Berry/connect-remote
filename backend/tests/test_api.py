@@ -764,6 +764,17 @@ def test_enroll_start_rejects_non_kia_us(client):
     assert "Kia" in r.json()["detail"]
 
 
+def test_enroll_start_accepts_canada_for_any_brand(client, provider):
+    """Every Canadian brand shares KiaUvoApiCA, which asks for a device OTP."""
+    for brand in (1, 2, 3):
+        creds = {**CREDS, "region": 2, "brand": brand}
+        r = client.post(
+            "/kia-us/enroll/start",
+            json={"credentials": creds, "notify_type": "EMAIL"},
+        )
+        assert r.status_code == 200, f"brand {brand}: {r.status_code}"
+
+
 def test_enroll_start_returns_destinations(client, provider):
     """Enrollment start returns masked destinations for OTP delivery."""
     r = client.post(

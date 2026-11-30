@@ -85,7 +85,7 @@ async function bootWithSavedUsername(expected: string) {
   );
 }
 
-describe("Kia-US enrolment section visibility", () => {
+describe("Device enrolment section visibility", () => {
   beforeEach(() => {
     vi.resetModules();
     storage.clear();
@@ -184,7 +184,7 @@ describe("Kia-US enrolment section visibility", () => {
     });
   });
 
-  it("never shows it on a Genesis build, whatever the region", async () => {
+  it("hides it on a Genesis build for a USA account", async () => {
     vi.stubEnv("VITE_BRAND", "genesis");
     storage.set(SETTINGS_KEY, savedSettings());
 
@@ -193,4 +193,19 @@ describe("Kia-US enrolment section visibility", () => {
     expect(document.title).toBe("Genesis Remote");
     expect(el("enroll-section").style.display).toBe("none");
   });
+
+  // Every Canadian brand shares one API, and it asks for a device code too.
+  // Before this, a Canadian owner got a 409 with no enrolment UI to answer it.
+  it.each(["kia", "hyundai", "genesis"])(
+    "shows it on a %s build for a saved Canada account with no token",
+    async (brand) => {
+      vi.stubEnv("VITE_BRAND", brand);
+      storage.set(SETTINGS_KEY, savedSettings({ region: 2 }));
+
+      await bootWithSavedUsername("kia.owner@example.com");
+
+      expect(el<HTMLSelectElement>("acct-region").value).toBe("2");
+      expect(el("enroll-section").style.display).not.toBe("none");
+    },
+  );
 });

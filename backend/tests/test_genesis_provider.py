@@ -383,3 +383,83 @@ def test_status_paths_do_not_rediscover():
     provider.get_cached_status()
     provider.get_cached_status(vehicle_id="v2")
     assert discoveries == []
+
+
+# ---------------------------------------------------------------------------
+# Device OTP: _prepare raises ReenrollRequired, and every public path must let
+# it through untouched. Swallowed by a generic `except Exception`, it became
+# UpstreamError, the proxy answered 502 instead of 409, and the app told the
+# user the car service "could not be reached" instead of showing enrolment.
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda p: p.get_cached_status(),
+        lambda p: p.force_refresh(),
+        lambda p: p.get_raw_fields(),
+        lambda p: p.list_vehicles(),
+        lambda p: p.lock(),
+    ],
+    ids=["status", "refresh", "debug_fields", "vehicles", "command"],
+)
+def test_otp_required_reaches_the_proxy_as_reenroll(monkeypatch, call):
+    from hyundai_kia_connect_api.exceptions import AuthenticationOTPRequired
+
+    from app.providers.base import ReenrollRequired
+
+    provider = make_login_provider(
+        monkeypatch, AuthenticationOTPRequired("OTP required to refresh token")
+    )
+    with pytest.raises(ReenrollRequired):
+        call(provider)
+
+
+# ---------------------------------------------------------------------------
+# Canada: the lib derives the trusted-device id from the host's MAC and
+# hostname, which change when the container is rebuilt. The provider pins it.
+
+
+def make_canada_provider(device_token=None) -> GenesisProvider:
+    return GenesisProvider(
+        username="u@example.com",
+        password="p",
+        pin="1234",
+        region=2,
+        brand=1,
+        device_token=device_token,
+    )
+
+
+def test_canada_uses_the_device_id_from_the_stored_token():
+    provider = make_canada_provider({"device_id": "enrolled-id"})
+    assert provider._vm.api._get_device_id() == "enrolled-id"
+
+
+def test_canada_without_a_token_keeps_the_lib_host_id(monkeypatch):
+    # Unenrolled and older clients must see no change from today's behaviour.
+    from hyundai_kia_connect_api.KiaUvoApiCA import KiaUvoApiCA
+
+    monkeypatch.setattr(KiaUvoApiCA, "_get_device_id", lambda self: "host-id")
+    provider = make_canada_provider()
+    monkeypatch.setattr(KiaUvoApiCA, "_get_device_id", lambda self: "rebuilt-id")
+    assert provider._vm.api._get_device_id() == "host-id"
+
+
+def test_canada_token_for_the_phone_carries_the_pinned_device_id():
+    # The CA lib builds its Token without a device_id, so without this the
+    # phone would store a token that cannot restore the trusted device.
+    from hyundai_kia_connect_api.Token import Token
+
+    provider = make_canada_provider({"device_id": "enrolled-id"})
+    provider._vm.token = Token(username="u", password="p", access_token="a")
+    d = provider._safe_token_dict()
+    assert d["device_id"] == "enrolled-id"
+    assert "password" not in d
+
+
+def test_other_regions_do_not_pin_a_device_id():
+    provider = GenesisProvider(
+        username="u", password="p", pin="1234", region=1, brand=3
+    )
+    assert provider._pinned_device_id is None

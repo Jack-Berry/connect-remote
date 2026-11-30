@@ -39,6 +39,10 @@ from .base import (
 
 logger = logging.getLogger(__name__)
 
+# const.REGION_CANADA's numeric code. Every Canadian brand goes through
+# KiaUvoApiCA, which asks for a device OTP on an untrusted device.
+CANADA_REGION = 2
+
 
 def _has_genuine_fuel(v) -> bool:
     """True only on real fuel evidence. Every pure-EV payload in every region
@@ -156,6 +160,22 @@ class GenesisProvider:
             pin=pin,
             token=stored_token,
         )
+        # Canada: the lib never stores the trusted-device id in the token. It
+        # derives it from the host's MAC and hostname on every call, and in a
+        # container both change when the container is rebuilt, so each deploy
+        # would silently un-trust every enrolled Canadian account. Pin the id
+        # for this provider's life: the one the phone stored at enrolment if
+        # it sent a device token, else the lib's own host-derived id (which is
+        # what unenrolled and older clients have always used). _safe_token_dict
+        # writes it into the token the phone stores, like the Kia-US flow.
+        self._pinned_device_id: str | None = None
+        if region == CANADA_REGION:
+            api = self._vm.api
+            device_id = (stored_token.device_id if stored_token else None) or (
+                api._get_device_id()
+            )
+            api._get_device_id = lambda: device_id
+            self._pinned_device_id = device_id
         # Vehicle discovery runs once per provider life; after that the VM's
         # vehicles dict is the list. One account can hold several cars, so the
         # chosen car is a per-call argument rather than provider state.
@@ -222,7 +242,7 @@ class GenesisProvider:
                 # auth failure (credentials are fine, only device trust is
                 # absent). Raise immediately; the proxy maps this to 409.
                 raise ReenrollRequired(
-                    "This account requires device enrollment (Kia-US OTP). "
+                    "This account requires device enrollment (one-time code). "
                     "Complete enrollment via /kia-us/enroll/start and "
                     "/kia-us/enroll/verify."
                 )
@@ -276,6 +296,8 @@ class GenesisProvider:
         d.pop("username", None)
         d.pop("password", None)
         d.pop("pin", None)
+        if self._pinned_device_id and not d.get("device_id"):
+            d["device_id"] = self._pinned_device_id
         return d
 
     def start_enrollment(self, notify_type: str) -> dict:
@@ -461,7 +483,7 @@ class GenesisProvider:
                     lock_wait, t1 - t0, time.monotonic() - t1,
                 )
                 return self._to_status(vid)
-            except (UpstreamError, ProviderDataError, AuthError, UnknownVehicleError):
+            except (ReenrollRequired, UpstreamError, ProviderDataError, AuthError, UnknownVehicleError):
                 raise
             except AuthenticationError as exc:  # token died mid-session
                 raise AuthError(self._scrub(exc)) from exc
@@ -483,7 +505,7 @@ class GenesisProvider:
                     lock_wait, t1 - t0, time.monotonic() - t1,
                 )
                 return self._to_status(vid)
-            except (UpstreamError, ProviderDataError, AuthError, UnknownVehicleError):
+            except (ReenrollRequired, UpstreamError, ProviderDataError, AuthError, UnknownVehicleError):
                 raise
             except AuthenticationError as exc:
                 raise AuthError(self._scrub(exc)) from exc
@@ -500,7 +522,7 @@ class GenesisProvider:
                 vid = self._prepare(vehicle_id)
                 self._vm.update_vehicle_with_cached_state(vid)
                 v = self._vm.vehicles[vid]
-            except (UpstreamError, AuthError, UnknownVehicleError):
+            except (ReenrollRequired, UpstreamError, AuthError, UnknownVehicleError):
                 raise
             except AuthenticationError as exc:
                 raise AuthError(self._scrub(exc)) from exc
@@ -546,7 +568,7 @@ class GenesisProvider:
                     }
                     for v in self._vm.vehicles.values()
                 ]
-            except (UpstreamError, AuthError):
+            except (ReenrollRequired, UpstreamError, AuthError):
                 raise
             except AuthenticationError as exc:
                 raise AuthError(self._scrub(exc)) from exc
@@ -629,7 +651,7 @@ class GenesisProvider:
                     "timing command %s: lock wait %.1fs, login/prepare %.1fs, command call %.1fs",
                     name, lock_wait, t1 - t0, time.monotonic() - t1,
                 )
-            except (UpstreamError, AuthError, UnknownVehicleError):
+            except (ReenrollRequired, UpstreamError, AuthError, UnknownVehicleError):
                 raise
             except AuthenticationError as exc:
                 raise AuthError(self._scrub(exc)) from exc

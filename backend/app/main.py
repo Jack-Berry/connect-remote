@@ -549,14 +549,17 @@ def unlock(body: CredentialedRequest, request: Request) -> CommandAccepted:
     )
 
 
-# -- Kia-US OTP enrollment ---------------------------------------------------
-# These endpoints exist only because Kia-US (brand=1, region=3) requires a
-# device-trust OTP on first login. Other brand/region combos never need them.
+# -- Device OTP enrollment ---------------------------------------------------
+# These endpoints exist because Kia-US (brand=1, region=3) and every Canadian
+# brand (region=2, all served by KiaUvoApiCA) require a device-trust OTP on an
+# untrusted device. Other brand/region combos never need them. The paths keep
+# their /kia-us/ prefix because shipped apps call them by that name.
 # The flow is: start → user receives email/SMS code → verify → phone stores
 # the returned device_token and sends it with every subsequent request.
 
 KIA_US_BRAND = 1  # const.BRAND_KIA
 KIA_US_REGION = 3  # const.REGION_USA
+CANADA_REGION = 2  # const.REGION_CANADA, any brand
 
 
 class EnrollStartBody(CredentialedRequest):
@@ -571,19 +574,25 @@ class EnrollVerifyBody(CredentialedRequest):
     code: str = Field(min_length=1, description="The OTP code from the email/SMS")
 
 
+def _needs_device_otp(creds: Credentials) -> bool:
+    if creds.region == CANADA_REGION:
+        return True
+    return creds.brand == KIA_US_BRAND and creds.region == KIA_US_REGION
+
+
 def _require_kia_us(creds: Credentials) -> None:
-    if creds.brand != KIA_US_BRAND or creds.region != KIA_US_REGION:
+    if not _needs_device_otp(creds):
         raise HTTPException(
             status_code=400,
-            detail="Device enrollment is only required for Kia + USA. "
-            f"Got brand={creds.brand} region={creds.region}.",
+            detail="Device enrollment is only required for Kia + USA "
+            f"and for Canada. Got brand={creds.brand} region={creds.region}.",
         )
 
 
 @app.post("/kia-us/enroll/start")
 @limiter.limit(RATE_EXPENSIVE)
 def enroll_start(body: EnrollStartBody, request: Request) -> dict:
-    """Kick off Kia-US OTP device enrollment. Returns masked destinations
+    """Kick off device OTP enrollment (Kia-US, Canada). Returns masked destinations
     (email/phone) or ``{"enrolled": true}`` if already trusted."""
     _require_kia_us(body.credentials)
     # Per-credential throttle: 3/hour — prevents OTP spam to someone else's

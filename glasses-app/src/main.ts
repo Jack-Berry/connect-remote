@@ -174,8 +174,13 @@ let connectGen = 0;
 let lastError: { endpoint: string; status: number; detail: string } | null =
   null;
 
-// Kia + US: brand code 1, region code 3.
-const IS_KIA_US = BRAND.apiBrandCode === 1;
+// Accounts that need a one-time code to trust this app: Kia in the USA
+// (brand 1, region 3) and every brand in Canada (region 2), which all share
+// one Canadian API. The stored token keeps its old `kiaUsDeviceToken` name so
+// existing Kia-US owners keep theirs.
+function needsDeviceOtp(region: number): boolean {
+  return region === 2 || (BRAND.apiBrandCode === 1 && region === 3);
+}
 
 function credentialsFrom(s: AppSettings) {
   return {
@@ -185,9 +190,9 @@ function credentialsFrom(s: AppSettings) {
     region: s.region,
     // Brand is build-time (one packed app per brand), not a setting.
     brand: BRAND.apiBrandCode,
-    // Kia-US: include the stored device token so the proxy can reuse the
-    // trusted device identity. Ignored by other brand/region combos.
-    ...(IS_KIA_US && s.region === 3 && s.kiaUsDeviceToken
+    // Kia-US and Canada: include the stored device token so the proxy can
+    // reuse the trusted device identity. Ignored by other brand/region combos.
+    ...(needsDeviceOtp(s.region) && s.kiaUsDeviceToken
       ? { device_token: s.kiaUsDeviceToken }
       : {}),
   };
@@ -1872,13 +1877,13 @@ function bindPhoneUi() {
     if (!enrollExplainer) return;
     enrollExplainer.textContent =
       step === 2 && dest
-        ? `${BRAND.serviceName} (US) needs a one-time code to trust this app. Sent to ${maskDestination(dest)}.`
-        : `${BRAND.serviceName} (US) needs a one-time code to trust this app. It expires after a few minutes.`;
+        ? `${BRAND.serviceName} needs a one-time code to trust this app. Sent to ${maskDestination(dest)}.`
+        : `${BRAND.serviceName} needs a one-time code to trust this app. It expires after a few minutes.`;
   }
   setEnrollStep(1);
 
   function needsEnrollment(): boolean {
-    return IS_KIA_US && Number(regionEl.value) === 3;
+    return needsDeviceOtp(Number(regionEl.value));
   }
 
   function showEnrollSection() {
@@ -2084,8 +2089,7 @@ function bindPhoneUi() {
       brand: BRAND.apiBrandCode,
       // After enrollment, Test connection must include the stored device
       // token so the proxy recognises the trusted device and skips OTP.
-      ...(IS_KIA_US &&
-      Number(regionEl.value) === 3 &&
+      ...(needsDeviceOtp(Number(regionEl.value)) &&
       settings.kiaUsDeviceToken
         ? { device_token: settings.kiaUsDeviceToken }
         : {}),
