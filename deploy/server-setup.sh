@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# One-time setup for the proxy VPS (DigitalOcean, Ubuntu 24.04,
-# 178.128.168.63 / car-proxy.berrydev.co.uk).
+# One-time setup for the proxy VPS (any Ubuntu LTS box from any provider).
 #
 # RUN THIS MANUALLY, SECTION BY SECTION, over SSH as root — read each section
 # before running it. It is written to be safe to re-run, but it is a runbook
@@ -13,8 +12,8 @@
 #     has succeeded — otherwise you lock yourself out of the box.
 #
 # Before starting: create DNS A records
-#     car-proxy.berrydev.co.uk -> 178.128.168.63
-#     flight.berrydev.co.uk    -> 178.128.168.63
+#     car-proxy.berrydev.co.uk -> <vps public IP>
+#     flight.berrydev.co.uk    -> <vps public IP>
 # The host-managed reverse proxy must be configured for both hostnames before
 # the first `docker compose up`.
 
@@ -23,7 +22,7 @@ set -euo pipefail
 # --- Adjust these ----------------------------------------------------------
 DEPLOY_USER="deploy"
 # Public key that will be allowed to log in as ${DEPLOY_USER}. Root's key is
-# already on the box (DigitalOcean installs it at provisioning).
+# already on the box (most VPS providers install it at provisioning).
 PUBKEY_SOURCE="/root/.ssh/authorized_keys"
 # ---------------------------------------------------------------------------
 
@@ -77,7 +76,7 @@ echo "### 5. STOP — verify deploy-user access from your OWN machine"
 cat <<'EOF'
   In a NEW terminal on your laptop (keep this root session open!):
 
-      ssh deploy@car-proxy.berrydev.co.uk
+      ssh deploy@<vps-host>
       docker ps          # should work without sudo (docker group)
 
   Do not continue to section 6 until that login works.
@@ -100,8 +99,8 @@ EOF
 # sshd -t                       # syntax check BEFORE reloading
 # systemctl reload ssh
 # # Keep this root session open and confirm once more from your laptop:
-# #   ssh deploy@car-proxy.berrydev.co.uk   -> must work
-# #   ssh root@car-proxy.berrydev.co.uk    -> must now be refused
+# #   ssh deploy@<vps-host>   -> must work
+# #   ssh root@<vps-host>     -> must now be refused
 # ---------------------------------------------------------------------------
 
 echo "Base setup done. See deploy/README.md for the first deploy."

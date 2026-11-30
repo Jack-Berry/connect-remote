@@ -1,8 +1,8 @@
 # Deploying the hosted proxy
 
 The proxy serves users at `https://car-proxy.berrydev.co.uk` and
-`https://flight.berrydev.co.uk` — a DigitalOcean VPS (Ubuntu 24.04,
-178.128.168.63) running one container via Docker Compose:
+`https://flight.berrydev.co.uk`, from a small Linux VPS (Ubuntu LTS) running
+one container via Docker Compose:
 
 - **proxy** — the FastAPI app. No published ports; reachable as `proxy:8000`
   from the host's separately managed reverse proxy over the existing
@@ -31,7 +31,7 @@ curl -s -H "X-Debug-Token: $SHAPES_DEBUG_TOKEN" \
 ## One-time server setup
 
 1. Create DNS A records for `car-proxy.berrydev.co.uk` and
-   `flight.berrydev.co.uk` pointing to `178.128.168.63`, and configure the
+   `flight.berrydev.co.uk` pointing to the VPS's public IP, and configure the
    separately managed host reverse proxy to terminate TLS and forward both
    hostnames to `proxy:8000` on `connect-remote_default`.
 2. SSH in as root and work through [server-setup.sh](server-setup.sh)
@@ -61,7 +61,7 @@ The host-managed reverse proxy must be ready before the first request.
 ## Deploying an update
 
 ```sh
-ssh deploy@car-proxy.berrydev.co.uk
+ssh deploy@<vps-host>
 cd connect-remote
 git pull
 GIT_COMMIT=$(git rev-parse --short HEAD) docker compose up -d --build

@@ -15,7 +15,7 @@ identifiers. Two testers whose cars report low washer fluid are one row that
 says 2. There is deliberately no way back from a row to a person, a car, or a
 moment in time — the count is the entire record.
 
-Persisted next to the shapes file on the same droplet volume (a sibling of
+Persisted next to the shapes file on the same server volume (a sibling of
 SHAPE_CAPTURE_PATH, so ops has one thing to reason about); unset path = memory
 only. Exposed via the token-gated GET /debug/shapes alongside the shapes.
 

@@ -10,7 +10,7 @@ telling us anything about the tester.
 Deliberately NOT keyed by account or credential hash: two testers with the
 same model of car collapse into one entry, and nothing here links back to a
 person. One shape per key, overwritten on change; a JSON dump is written to
-SHAPE_CAPTURE_PATH (a droplet-volume file) whenever a shape appears or
+SHAPE_CAPTURE_PATH (a server-volume file) whenever a shape appears or
 changes, so shapes survive restarts. Unset path = in-memory only.
 
 Disclosed in PRIVACY.md. record() never raises — shape capture must never

@@ -28,7 +28,18 @@ glasses-app/dist/
 # Local logs / scratch data
 *.log
 logs/
-backend/scripts/raw_data.json
+# Raw car dumps carry a real VIN, GPS fix and ECU firmware strings — never
+# commit one, whatever it is named.
+backend/scripts/*.json
+# Diagnostic reports pasted in by testers. The proxy redacts the VIN and the
+# GPS fix, but what is left still describes one identifiable person's car:
+# odometer, and dated per-trip distances. They arrive named whatever the
+# tester called them, so match loosely and keep them out of the public repo.
+*[Dd]iagnostic*.txt
+*[Dd]iagnostics*.json
 
 # Internal notes — not for the public repo
 docs-internal/
+
+# Local agent/editor config (settings.local.json is a common secret leak path)
+.claude/

@@ -77,7 +77,7 @@ def test_hostile_vehicle_never_raises():
 
 
 def test_unwritable_dir_reproduces_prod_eacces(tmp_path, caplog):
-    """The actual droplet condition: directory exists, not writable by us —
+    """The actual production condition: directory exists, not writable by us —
     open(.tmp) fails EACCES. Boot must announce DEGRADED; record must keep
     capturing in memory without raising."""
     if os.geteuid() == 0:

@@ -34,12 +34,17 @@ class FakeCar:
     flipped without a restart. Extra cars pin their kind instead.
     """
 
-    def __init__(self, vid, name, model, year, kind=None):
+    def __init__(self, vid, name, model, year, kind=None, unit="mi"):
         self.id = vid
         self.name = name
         self.model = model
         self.year = year
         self._kind = kind
+        # Two cars on ONE account really do report different units — a US
+        # tester's EV said miles and his petrol car kilometres, which made the
+        # HUD change units when he switched. Reproduce it rather than
+        # pretending an account is internally consistent.
+        self.unit = unit
         self.locked = True
         self.climate_on = False
         self.charging = True
@@ -64,7 +69,9 @@ def _build_garage() -> list[FakeCar]:
         # Fuel-only, so switching to it flips the phone form to the fuel
         # layout and drops the charge actions from the glasses menu — the
         # visible proof that the selection reached the classification.
-        cars.append(FakeCar("fake-2", "Runabout", "TUCSON", 2021, kind="HEV"))
+        cars.append(
+            FakeCar("fake-2", "Runabout", "TUCSON", 2021, kind="HEV", unit="km")
+        )
     return cars
 
 
@@ -131,7 +138,7 @@ class FakeProvider:
                 warnings=warnings,
                 fuel_level_percent=62,
                 fuel_range=310,
-                range_unit="mi",
+                range_unit=car.unit,
                 locked=car.locked,
                 charging=None,
                 climate_on=car.climate_on,
@@ -153,7 +160,7 @@ class FakeProvider:
             fuel_range=340 if phev else None,
             soc_percent=82 if not phev else 55,
             range_value=317 if not phev else 25,
-            range_unit="mi",
+            range_unit=car.unit,
             locked=car.locked,
             charging=car.charging,
             charge_eta_minutes=95 if car.charging else None,
