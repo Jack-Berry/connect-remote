@@ -4,7 +4,7 @@
  *  (backend/tests/test_powertrain.py is the other half of the contract). */
 
 import { getTextWidth } from "@evenrealities/pretext";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { VehicleStatus } from "./api";
 import {
@@ -15,11 +15,15 @@ import {
   formatHudRow,
   formatMenuInfo,
   hasEnergyData,
+  hudLabel,
+  RANGE_PENDING,
   prioritiseMenu,
   sameMenu,
 } from "./display";
+import { BRAND } from "./brand";
 import type { FinderView } from "./finder";
-import { DEFAULT_SETTINGS } from "./settings";
+import type { AppSettings } from "./settings";
+import { DEFAULT_SETTINGS, nextVehicleId } from "./settings";
 
 const EV: VehicleStatus = {
   powertrain: "EV",
@@ -439,5 +443,193 @@ describe("formatFinder", () => {
     );
     expect(out.main.trim()).toBe("No GPS signal");
     expect(out.foot).toContain("Tap: back");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Multi-car HUD label. With two cars the brand word is ambiguous — the tester
+// has to be able to tell at a glance which car the HUD is describing.
+
+describe("hudLabel", () => {
+  it("shows the car name once the account holds more than one", () => {
+    expect(hudLabel({ ...EV, vehicle_name: "Runabout", vehicle_count: 2 })).toBe(
+      "Runabout",
+    );
+  });
+
+  it("keeps the brand word for a single-car account", () => {
+    // The name is usually just the model again — the brand reads better.
+    expect(hudLabel({ ...EV, vehicle_name: "Runabout", vehicle_count: 1 })).toBe(
+      BRAND.name,
+    );
+  });
+
+  it("keeps the brand word when an older proxy sends neither field", () => {
+    expect(hudLabel(EV)).toBe(BRAND.name);
+  });
+
+  it("keeps the brand word when the count says multi but the name is missing", () => {
+    expect(hudLabel({ ...EV, vehicle_count: 2 })).toBe(BRAND.name);
+    expect(hudLabel({ ...EV, vehicle_name: "   ", vehicle_count: 2 })).toBe(BRAND.name);
+  });
+
+  it("keeps the brand word before the first fetch", () => {
+    expect(hudLabel(null)).toBe(BRAND.name);
+  });
+
+  it("truncates a long name instead of overflowing the row", () => {
+    const long = "My Very Long Vehicle Nickname That Never Ends";
+    const label = hudLabel({ ...EV, vehicle_name: long, vehicle_count: 2 });
+    expect(label.length).toBeLessThan(long.length);
+    expect(getTextWidth(label)).toBeLessThanOrEqual(140);
+  });
+});
+
+describe("formatHudRow with a car name", () => {
+  it("puts the car name where the brand word was", () => {
+    const row = formatHudRow({ ...EV, vehicle_name: "Runabout", vehicle_count: 2 });
+    expect(row).toContain("Runabout");
+    expect(row).not.toContain(BRAND.name);
+  });
+
+  it("still fits the row with the worst-case fuel car", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    formatHudRow({
+      powertrain: "PHEV",
+      vehicle_name: "My Very Long Vehicle Nickname",
+      vehicle_count: 2,
+      locked: false,
+      fuel_level_percent: 60,
+      fuel_range: 340,
+      soc_percent: 55,
+      range_value: 25,
+      range_unit: "mi",
+    });
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Glasses car switcher. Asked for by the tester after using the phone picker:
+// switching should not need reaching for the phone.
+
+const GARAGE = [
+  { id: "ev", name: "Ioniq", model: "IONIQ 5" },
+  { id: "ice", name: "Runabout", model: "TUCSON" },
+];
+
+const withCars = (over: Partial<AppSettings> = {}): AppSettings => ({
+  ...DEFAULT_SETTINGS,
+  vehicles: GARAGE,
+  selectedVehicleId: "ev",
+  ...over,
+});
+
+describe("glasses car switcher", () => {
+  it("names the car the tap moves TO, not the current one", () => {
+    // The HUD top row already shows where you are.
+    const item = buildMenuItems(EV, withCars()).find((i) => i.key === "vehicle");
+    expect(item?.label).toBe("Switch to Runabout");
+  });
+
+  it("sits at the bottom, above Refresh and Quit", () => {
+    const keys = buildMenuItems(EV, withCars()).map((i) => i.key);
+    expect(keys.slice(-3)).toEqual(["vehicle", "refresh", "quit"]);
+  });
+
+  it("stays off single-car accounts entirely", () => {
+    const one = withCars({ vehicles: [GARAGE[0]] });
+    expect(buildMenuItems(EV, one).some((i) => i.key === "vehicle")).toBe(false);
+    // And off accounts that have never listed their cars.
+    expect(buildMenuItems(EV, DEFAULT_SETTINGS).some((i) => i.key === "vehicle")).toBe(
+      false,
+    );
+  });
+
+  it("cycles round the list", () => {
+    expect(nextVehicleId(GARAGE, "ev")).toBe("ice");
+    expect(nextVehicleId(GARAGE, "ice")).toBe("ev");
+    // A stale selection still lands somewhere rather than doing nothing.
+    expect(nextVehicleId(GARAGE, "sold-last-year")).toBe("ice");
+    expect(nextVehicleId(GARAGE, undefined)).toBe("ice");
+  });
+
+  it("survives the menu cap, unlike refresh", () => {
+    // A two-car user who was promised this must not lose it to trimming.
+    // A two-car user who was promised this must not lose it to trimming, so
+    // it outranks the refresh timestamp and the charge actions.
+    const items = buildMenuItems(EV, withCars());
+    const kept = prioritiseMenu(items, 7).map((i) => i.key);
+    expect(kept).toContain("vehicle");
+    expect(kept).not.toContain("refresh");
+    expect(kept.at(-1)).toBe("quit");
+  });
+
+  it("keeps the label inside the sidebar for a long car name", () => {
+    const long = [
+      { id: "a", name: "The Extremely Long Nickname Of Doom", model: "X" },
+      { id: "b", name: "B", model: "Y" },
+    ];
+    const item = buildMenuItems(
+      EV,
+      withCars({ vehicles: long, selectedVehicleId: "b" }),
+    ).find((i) => i.key === "vehicle");
+    expect(getTextWidth(item!.label)).toBeLessThanOrEqual(238);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Untrustworthy range. From the beta tester: lock the doors, and the HUD
+// claimed 0 range on a car sitting at 68% battery. The car reports that for a
+// few seconds after being woken, before it recomputes.
+
+describe("range we do not believe", () => {
+  it("says Updating instead of claiming zero range on a charged car", () => {
+    const row = formatHudRow({ ...EV, range_value: 0, soc_percent: 68 });
+    expect(row).toContain(RANGE_PENDING);
+    // The alarming lie must be gone: no "0 mi" anywhere on the row.
+    expect(row).not.toMatch(/\b0\s*mi\b/);
+    // The number we DO trust still shows.
+    expect(row).toContain("68%");
+  });
+
+  it("still shows a genuine zero when the car really is flat", () => {
+    // Deliberately narrow: both numbers at zero is a real state, and hiding
+    // it would be its own lie.
+    const row = formatHudRow({ ...EV, range_value: 0, soc_percent: 0 });
+    expect(row).toContain("0 mi");
+    expect(row).not.toContain(RANGE_PENDING);
+  });
+
+  it("leaves an ordinary reading alone", () => {
+    expect(formatHudRow(EV)).not.toContain(RANGE_PENDING);
+  });
+
+  it("applies the same rule to a fuel car", () => {
+    // A tank with petrol in it does not do 0 miles either.
+    const row = formatHudRow({
+      powertrain: "ICE",
+      locked: true,
+      fuel_level_percent: 62,
+      fuel_range: 0,
+      range_unit: "mi",
+    });
+    expect(row).toContain(RANGE_PENDING);
+    expect(row).toContain("62%");
+  });
+
+  it("keeps the row inside the panel while showing it", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    formatHudRow({
+      ...EV,
+      vehicle_name: "Runabout",
+      vehicle_count: 2,
+      locked: false,
+      range_value: 0,
+      soc_percent: 68,
+    });
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 });

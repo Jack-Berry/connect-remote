@@ -22,6 +22,13 @@ import {
   tempFieldState,
   tempStep,
   toCanonicalC,
+  resolveSelectedVehicle,
+  vehicleLabel,
+  vehiclePickerVisible,
+  convertDistance,
+  normaliseStatusDistance,
+  powertrainFor,
+  resolveDistanceUnit,
 } from "./settings";
 
 describe("chargeLimitsRelevant", () => {
@@ -292,5 +299,279 @@ describe("formatTemp", () => {
 
   it("never shows a fractional Fahrenheit degree", () => {
     expect(formatTemp(22.5, "F")).toBe("73°F");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Multi-car: the picker's pure rules.
+
+describe("vehicleLabel", () => {
+  it("combines a nickname with the model", () => {
+    expect(vehicleLabel({ id: "v1", name: "Daily", model: "IONIQ 5" })).toBe(
+      "Daily (IONIQ 5)",
+    );
+  });
+
+  it("does not repeat itself when the name IS the model", () => {
+    expect(vehicleLabel({ id: "v1", name: "TUCSON", model: "TUCSON" })).toBe("TUCSON");
+  });
+
+  it("falls back through the fields the upstream may leave blank", () => {
+    expect(vehicleLabel({ id: "v1", name: null, model: "TUCSON" })).toBe("TUCSON");
+    expect(vehicleLabel({ id: "v1", name: "Daily", model: null })).toBe("Daily");
+    // Never a blank row: the id is ugly but it identifies the entry.
+    expect(vehicleLabel({ id: "v1", name: "  ", model: null })).toBe("v1");
+    expect(vehicleLabel({ id: "v1" })).toBe("v1");
+  });
+});
+
+describe("vehiclePickerVisible", () => {
+  it("appears only when there is a choice to make", () => {
+    expect(vehiclePickerVisible([{ id: "a" }, { id: "b" }])).toBe(true);
+    expect(vehiclePickerVisible([{ id: "a" }])).toBe(false);
+    expect(vehiclePickerVisible([])).toBe(false);
+    // Older proxy: /vehicles never answered, so we know of no cars at all.
+    expect(vehiclePickerVisible(undefined)).toBe(false);
+  });
+});
+
+describe("resolveSelectedVehicle", () => {
+  const two = [{ id: "a" }, { id: "b" }];
+
+  it("keeps a saved car that is still on the account", () => {
+    expect(resolveSelectedVehicle("b", two)).toBe("b");
+  });
+
+  it("pins the first car explicitly rather than leaving it unset", () => {
+    // Upstream list order is not guaranteed stable between logins, so an
+    // unset selection could silently switch cars on the user.
+    expect(resolveSelectedVehicle(undefined, two)).toBe("a");
+  });
+
+  it("drops a car that is no longer on the account", () => {
+    // Sold, or the credentials now point somewhere else. Sending it would 404.
+    expect(resolveSelectedVehicle("sold-last-year", two)).toBe("a");
+  });
+
+  it("stores nothing for a single-car account or an older proxy", () => {
+    // Keeps those requests byte-identical to pre-picker builds.
+    expect(resolveSelectedVehicle("a", [{ id: "a" }])).toBeUndefined();
+    expect(resolveSelectedVehicle("a", undefined)).toBeUndefined();
+  });
+});
+
+describe("multi-car settings persistence", () => {
+  it("survives a JSON round trip", () => {
+    const saved: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      selectedVehicleId: "v2",
+      vehicles: [{ id: "v1", name: "Daily", model: "IONIQ 5", year: 2024 }],
+    };
+    const loaded = { ...DEFAULT_SETTINGS, ...JSON.parse(JSON.stringify(saved)) };
+    expect(loaded.selectedVehicleId).toBe("v2");
+    expect(loaded.vehicles?.[0].model).toBe("IONIQ 5");
+  });
+
+  it("loads settings saved before the picker existed", () => {
+    // The merge-over-defaults in loadSettings is what makes the new fields
+    // additive; an upgrading install must not come back configured-but-broken.
+    const legacy = JSON.parse('{"username":"u","password":"p","region":1}');
+    const loaded = { ...DEFAULT_SETTINGS, ...legacy };
+    expect(loaded.selectedVehicleId).toBeUndefined();
+    expect(vehiclePickerVisible(loaded.vehicles)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Distance units. From a real US tester: his EV reported miles and his petrol
+// car kilometres on the SAME account, so the HUD changed units when he
+// switched cars.
+
+const us = (o: Partial<AppSettings> = {}): AppSettings =>
+  ({ ...DEFAULT_SETTINGS, region: 3, ...o });
+const eu = (o: Partial<AppSettings> = {}): AppSettings =>
+  ({ ...DEFAULT_SETTINGS, region: 1, ...o });
+
+describe("resolveDistanceUnit", () => {
+  it("pins the USA to miles whatever the car said", () => {
+    // The bug this exists for: two cars, two answers, one confused American.
+    expect(resolveDistanceUnit(us(), "a", "mi")).toBe("mi");
+    expect(resolveDistanceUnit(us(), "b", "km")).toBe("mi");
+  });
+
+  it("trusts the car in Europe, so UK accounts keep miles", () => {
+    // Region 1 is "Europe" and contains both the UK and metric Europe, so the
+    // region code alone cannot tell them apart. The car can.
+    expect(resolveDistanceUnit(eu(), "a", "mi")).toBe("mi");
+    expect(resolveDistanceUnit(eu(), "a", "km")).toBe("km");
+  });
+
+  it("settles Canada and Australia on km without asking the car", () => {
+    const ca = { ...DEFAULT_SETTINGS, region: 2 };
+    const au = { ...DEFAULT_SETTINGS, region: 5 };
+    expect(resolveDistanceUnit(ca, "a", "mi")).toBe("km");
+    expect(resolveDistanceUnit(au, "a", "mi")).toBe("km");
+  });
+
+  it("falls back to km when the car reported no unit at all", () => {
+    expect(resolveDistanceUnit(eu(), "a", null)).toBe("km");
+    expect(resolveDistanceUnit(eu(), "a", undefined)).toBe("km");
+  });
+
+  it("lets an explicit per-car choice overrule everything", () => {
+    const s = us({ distanceUnits: { a: "km" } });
+    expect(resolveDistanceUnit(s, "a", "mi")).toBe("km");
+    // ...and only for that car.
+    expect(resolveDistanceUnit(s, "b", "mi")).toBe("mi");
+  });
+
+  it("keys single-car accounts under the empty selector", () => {
+    const s = eu({ distanceUnits: { "": "mi" } });
+    expect(resolveDistanceUnit(s, undefined, "km")).toBe("mi");
+  });
+});
+
+describe("convertDistance", () => {
+  it("converts both ways, rounded to whole units", () => {
+    expect(convertDistance(100, "km", "mi")).toBe(62);
+    expect(convertDistance(62, "mi", "km")).toBe(100);
+  });
+
+  it("leaves a value alone when it is already in the target unit", () => {
+    expect(convertDistance(317, "mi", "mi")).toBe(317);
+  });
+
+  it("refuses to convert from an unknown unit", () => {
+    // Relabelling a number whose unit we never learned would turn "no
+    // information" into a confident wrong answer.
+    expect(convertDistance(317, null, "mi")).toBe(317);
+    expect(convertDistance(317, undefined, "km")).toBe(317);
+    expect(convertDistance(317, "furlongs", "km")).toBe(317);
+  });
+
+  it("survives a round trip at HUD precision", () => {
+    expect(convertDistance(convertDistance(317, "mi", "km"), "km", "mi")).toBe(317);
+  });
+});
+
+describe("normaliseStatusDistance", () => {
+  it("converts every distance in the status as a set", () => {
+    // range_unit covers all three; converting one and not the others would
+    // put a PHEV's two halves in different units.
+    const out = normaliseStatusDistance(
+      { range_unit: "km", range_value: 100, fuel_range: 200, total_range: 300 },
+      us(),
+      "a",
+    );
+    expect(out).toEqual({
+      range_unit: "mi",
+      range_value: 62,
+      fuel_range: 124,
+      total_range: 186,
+    });
+  });
+
+  it("leaves absent distances absent", () => {
+    const out = normaliseStatusDistance(
+      {
+        range_unit: "km",
+        range_value: 100,
+        fuel_range: null,
+        total_range: undefined,
+      },
+      us(),
+      "a",
+    );
+    expect(out.fuel_range).toBeNull();
+    expect(out.total_range).toBeUndefined();
+  });
+
+  it("returns the status untouched when no conversion is needed", () => {
+    const input = { range_unit: "mi", range_value: 317 };
+    expect(normaliseStatusDistance(input, us(), "a")).toBe(input);
+  });
+
+  it("returns the status untouched when the unit is unknown", () => {
+    const input = { range_unit: null, range_value: 317 };
+    expect(normaliseStatusDistance(input, us(), "a")).toBe(input);
+  });
+
+  it("gives both of the tester's cars the same unit", () => {
+    // The whole point: one account, two cars, two reported units, one HUD.
+    const s = us();
+    const ev = normaliseStatusDistance({ range_unit: "mi", range_value: 200 }, s, "ev");
+    const ice = normaliseStatusDistance({ range_unit: "km", range_value: 400 }, s, "ice");
+    expect(ev.range_unit).toBe("mi");
+    expect(ice.range_unit).toBe("mi");
+    expect(ice.range_value).toBe(249);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Per-car powertrain memory. A tester saw charge limits offered on his petrol
+// car: the account held ONE powertrain value, so switching cars either kept
+// the old car's layout or fell back to the permissive default until the next
+// status landed.
+
+describe("powertrainFor", () => {
+  it("remembers each car separately", () => {
+    const s: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      powertrains: {
+        ev: { type: "EV", fuelOnly: false },
+        ice: { type: "ICE", fuelOnly: true },
+      },
+    };
+    expect(powertrainFor(s, "ev")).toEqual({ type: "EV", fuelOnly: false });
+    expect(powertrainFor(s, "ice")).toEqual({ type: "ICE", fuelOnly: true });
+    // Which is what makes the form correct the instant you switch, with no
+    // wait for the new car's first status.
+    const relevant = (id: string) => {
+      const { type, fuelOnly } = powertrainFor(s, id);
+      return chargeLimitsRelevant(type, fuelOnly);
+    };
+    expect(relevant("ev")).toBe(true);
+    expect(relevant("ice")).toBe(false);
+  });
+
+  it("never lends one car's powertrain to another", () => {
+    // The actual failure: an unknown car must fall through to the permissive
+    // default, not inherit whatever was looked at last.
+    const s: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      lastPowertrain: "EV",
+      lastPowertrainFuelOnly: false,
+      powertrains: { ev: { type: "EV", fuelOnly: false } },
+    };
+    expect(powertrainFor(s, "ice")).toEqual({
+      type: undefined,
+      fuelOnly: undefined,
+    });
+  });
+
+  it("keeps pre-multi-car installs right on their single car", () => {
+    // No selector, no map: the legacy fields still describe the one car.
+    const s: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      lastPowertrain: "ICE",
+      lastPowertrainFuelOnly: true,
+    };
+    expect(powertrainFor(s, undefined)).toEqual({
+      type: "ICE",
+      fuelOnly: true,
+    });
+  });
+
+  it("prefers the per-car entry over the legacy fields", () => {
+    const s: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      lastPowertrain: "EV",
+      lastPowertrainFuelOnly: false,
+      powertrains: { "": { type: "ICE", fuelOnly: true } },
+    };
+    expect(powertrainFor(s, undefined)).toEqual({
+      type: "ICE",
+      fuelOnly: true,
+    });
   });
 });

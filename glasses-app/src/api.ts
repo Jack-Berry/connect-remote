@@ -44,6 +44,11 @@ export interface VehicleStatus {
    *  warnings.ts. */
   warnings?: string[] | null
   stale?: boolean | null
+  /** Which car this is, for accounts holding more than one. Both are absent
+   *  from an older proxy, which is indistinguishable from a single-car
+   *  account and treated the same: show the brand word, not a name. */
+  vehicle_name?: string | null
+  vehicle_count?: number | null
 }
 
 /** Sent in every request body. The proxy is stateless: it holds no account
@@ -56,6 +61,20 @@ export interface Credentials {
   brand: number
   /** Kia-US only: stored device token from OTP enrollment. */
   device_token?: Record<string, unknown>
+  /** Which car to act on, for accounts holding more than one. Omitted means
+   *  the account's first car — what every app version before the picker did,
+   *  and still the answer when the proxy has no /vehicles endpoint. */
+  vehicle_id?: string
+}
+
+/** One car on the account, as returned by POST /vehicles. `id` is the stable
+ *  handle sent back as Credentials.vehicle_id — unlike list position it
+ *  survives the upstream reordering the account. No VIN by design. */
+export interface VehicleInfo {
+  id: string
+  name?: string | null
+  model?: string | null
+  year?: number | null
 }
 
 export interface EnrollDestinations {
@@ -137,6 +156,12 @@ export class BackendClient {
 
   getStatus(): Promise<VehicleStatus> {
     return this.post('/status')
+  }
+
+  /** Every car on the account, for the settings picker. 404s on a proxy
+   *  predating multi-car support — callers treat that as "one car". */
+  listVehicles(): Promise<{ vehicles: VehicleInfo[] }> {
+    return this.post('/vehicles')
   }
 
   lock(): Promise<void> {

@@ -4,7 +4,12 @@ import type { VehicleStatus } from "./api";
 import { BRAND } from "./brand";
 import type { FinderView } from "./finder";
 import type { AppSettings } from "./settings";
-import { formatTemp, resolveTempUnit } from "./settings";
+import {
+  formatTemp,
+  nextVehicleId,
+  resolveTempUnit,
+  vehicleShortLabel,
+} from "./settings";
 
 // Two-layer UI on the 576x288 canvas:
 //   Layer 1 (HUD)  — one justified status row on top, charging/notes
@@ -132,6 +137,7 @@ export type MenuKey =
   | "climateOff"
   | "chargeStart"
   | "chargeStop"
+  | "vehicle"
   | "quit";
 
 export interface MenuItem {
@@ -185,6 +191,16 @@ export function buildMenuItems(
   // "Car position unknown" state explains itself and is the better answer.
   items.push({ key: "finder", label: "Find my car" });
 
+  // Multi-car accounts only: nextVehicleId returns nothing when there is
+  // nothing to switch to, so single-car users never see this. Names the car
+  // it moves TO rather than the current one — the HUD top row already shows
+  // where you are, so the menu is free to say where the tap goes.
+  const nextId = nextVehicleId(s.vehicles, s.selectedVehicleId);
+  const next = s.vehicles?.find((v) => v.id === nextId);
+  if (next) {
+    items.push({ key: "vehicle", label: `Switch to ${vehicleShortLabel(next)}` });
+  }
+
   // Cached /status only — force refresh is deliberately not on the glasses.
   const updated = timeOf(status?.last_updated ?? null);
   items.push({
@@ -222,6 +238,7 @@ export const MENU_PRIORITY: MenuKey[] = [
   "lock",
   "climateOn",
   "climateOff",
+  "vehicle",
   "refresh",
   "chargeStart",
   "chargeStop",
@@ -296,10 +313,31 @@ function chargingLine(status: VehicleStatus): string {
 // (every EV payload upstream carries a vestigial fuelLevel: 0), so presence
 // here can be trusted.
 
+/** Shown in place of a range the car has given us but we do not believe. */
+export const RANGE_PENDING = "Updating";
+
+/** True when a reported range contradicts the tank or battery beside it.
+ *
+ *  Zero range with charge left is not a state a car can actually be in; it is
+ *  what one reports for a few seconds after being woken, typically by a
+ *  command, before it recomputes. A beta tester hit exactly that: lock the
+ *  doors, and the HUD claimed 0 range on a car sitting at 68%.
+ *
+ *  Printing that 0 is the most alarming lie this display can tell, so the
+ *  reading is treated as not-yet-arrived instead. Deliberately narrow: a
+ *  genuinely flat car reports ~0 on BOTH numbers and still shows its 0,
+ *  because then it is true.
+ */
+function rangePending(range: number | null | undefined, level: number | null | undefined): boolean {
+  return range === 0 && level != null && level > 0;
+}
+
 // EV-side items in HUD order: range, then SoC.
 function evItems(status: VehicleStatus): string[] {
   const items: string[] = [];
-  if (status.range_value != null) {
+  if (rangePending(status.range_value, status.soc_percent)) {
+    items.push(RANGE_PENDING);
+  } else if (status.range_value != null) {
     const unit = status.range_unit ?? "";
     items.push(`${status.range_value}${unit ? ` ${unit}` : ""}`);
   }
@@ -312,7 +350,10 @@ function fuelLine(status: VehicleStatus): string | null {
   const parts: string[] = [];
   if (status.fuel_level_percent != null)
     parts.push(`${status.fuel_level_percent}%`);
-  if (status.fuel_range != null)
+  // Same rule on the fuel side: a tank with petrol in it does not do 0 miles.
+  if (rangePending(status.fuel_range, status.fuel_level_percent))
+    parts.push(RANGE_PENDING);
+  else if (status.fuel_range != null)
     parts.push(`${status.fuel_range}${status.range_unit ?? ""}`);
   return parts.length ? `Fuel ${parts.join(" · ")}` : null;
 }
@@ -331,7 +372,24 @@ function isBothSides(status: VehicleStatus): boolean {
   return fuelLine(status) != null && evItems(status).length > 0;
 }
 
-// HUD top row: brand · lock state · whatever energy data the car genuinely
+// Widest the first row item may be. The row also carries the lock word and
+// an energy reading, so the label gets roughly a third of the inner width —
+// enough for "IONIQ 5 N", short of crowding the fields that carry data.
+const HUD_LABEL_MAX_W = 140;
+
+/** First item of the top row: the car's name, but only when the account
+ *  holds more than one car and the proxy actually told us which this is.
+ *  With a single car the brand word is the better label (the name is often
+ *  just the model again), and an older proxy sends neither field — both
+ *  cases keep the pre-multi-car display. */
+export function hudLabel(status: VehicleStatus | null): string {
+  const count = status?.vehicle_count;
+  const name = status?.vehicle_name?.trim();
+  if (count != null && count > 1 && name) return pxTruncate(name, HUD_LABEL_MAX_W);
+  return BRAND.name;
+}
+
+// HUD top row: car/brand · lock state · whatever energy data the car genuinely
 // reports (EV: range + SoC; HEV/ICE/PHEV: fuel), evenly spaced. Nothing
 // else lives on the HUD except the bottom line.
 export function formatHudRow(status: VehicleStatus | null): string {
@@ -342,7 +400,7 @@ export function formatHudRow(status: VehicleStatus | null): string {
   if (!status) {
     return justifyRow([BRAND.name, lock, "range ?", "?%"], HUD_ROW_INNER_W);
   }
-  const items = [BRAND.name, lock];
+  const items = [hudLabel(status), lock];
   const fuel = fuelLine(status);
   if (isBothSides(status)) items.push(fuel as string);
   else if (fuel) items.push(fuel);

@@ -1,8 +1,8 @@
 {
-  "package_id": "com.jackberry.hyundairemote",
+  "package_id": "com.beriscope.hyundairemote",
   "edition": "202601",
   "name": "Hyundai Remote",
-  "version": "1.0.0",
+  "version": "1.1.3",
   "min_app_version": "2.0.0",
   "min_sdk_version": "0.0.10",
   "entrypoint": "index.html",

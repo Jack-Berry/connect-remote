@@ -95,6 +95,7 @@ import { type RadarLayout, computeScene, layoutFor, niceRange } from "./radar";
 import {
   type AppSettings,
   type Bridge,
+  type DistanceUnit,
   type TempUnit,
   DEFAULT_SETTINGS,
   REGIONS,
@@ -103,10 +104,17 @@ import {
   isConfigured,
   limitsNeedSending,
   loadSettings,
+  nextVehicleId,
+  normaliseStatusDistance,
+  powertrainFor,
+  resolveDistanceUnit,
+  resolveSelectedVehicle,
   resolveTempUnit,
   saveSettings,
   tempFieldState,
   toCanonicalC,
+  vehicleLabel,
+  vehiclePickerVisible,
 } from "./settings";
 import { WarningGate, renderWarningBanner, warningLines } from "./warnings";
 // Vite resolves JSON imports at build time — gives us the version string
@@ -195,6 +203,9 @@ function credentialsFrom(s: AppSettings) {
     ...(needsDeviceOtp(s.region) && s.kiaUsDeviceToken
       ? { device_token: s.kiaUsDeviceToken }
       : {}),
+    // Multi-car accounts only. Omitted on single-car accounts and on proxies
+    // with no /vehicles endpoint, where the proxy picks the one car itself.
+    ...(s.selectedVehicleId ? { vehicle_id: s.selectedVehicleId } : {}),
   };
 }
 
@@ -1246,6 +1257,12 @@ async function renderCurrent(note = "") {
       // the first status takes once the user is actually looking at the HUD,
       // and the path a re-queued warning takes once its blocking note clears.
       await maybeShowWarning();
+    } else if (view === "connect") {
+      // The connect page owns the screen until connectToBackend replaces it.
+      // This branch used to be absent, so "not finder, not hud" was treated as
+      // "must be menu" and any poll landing here OPENED a menu the user never
+      // asked for — over a page with no HUD behind it to go back to.
+      return;
     } else if (
       // Through prioritiseMenu with the accepted cap FIRST, so this compares
       // the menu we would render against the one on screen. Comparing the raw
@@ -1279,8 +1296,14 @@ async function pollStatus(note = "") {
     return;
   }
   try {
-    lastStatus = await client.getStatus();
+    lastStatus = normaliseStatusDistance(
+      await client.getStatus(),
+      settings,
+      settings.selectedVehicleId,
+    );
     applyPowertrain(lastStatus);
+    syncPhoneDistanceUnit?.();
+    learnVehiclesIfUnknown();
     // Offered, not fired: the gate decides if and when it can be seen.
     warningGate.offer(lastStatus);
     await renderCurrent(note);
@@ -1304,14 +1327,12 @@ async function pollStatus(note = "") {
 function renderPowertrainForm() {
   const el = document.getElementById("charge-limits-section");
   if (!el) return;
-  const show = chargeLimitsRelevant(
-    settings.lastPowertrain,
-    settings.lastPowertrainFuelOnly,
-  );
+  const { type, fuelOnly } = powertrainFor(settings, settings.selectedVehicleId);
+  const show = chargeLimitsRelevant(type, fuelOnly);
   el.style.display = show ? "" : "none";
   console.debug(
-    `powertrain form: ${settings.lastPowertrain ?? "none"}` +
-      `${settings.lastPowertrainFuelOnly ? " (fuel-only)" : ""} → charge limits ${show ? "shown" : "hidden"}`,
+    `powertrain form: ${type ?? "none"}` +
+      `${fuelOnly ? " (fuel-only)" : ""} → charge limits ${show ? "shown" : "hidden"}`,
   );
 }
 
@@ -1324,10 +1345,15 @@ function applyPowertrain(status: VehicleStatus | null) {
   if (typeof pt === "string" && status) {
     const fuelOnly =
       status.fuel_level_percent != null && status.soc_percent == null;
-    if (
-      settings.lastPowertrain !== pt ||
-      settings.lastPowertrainFuelOnly !== fuelOnly
-    ) {
+    const key = settings.selectedVehicleId ?? "";
+    const known = settings.powertrains?.[key];
+    if (known?.type !== pt || known?.fuelOnly !== fuelOnly) {
+      settings.powertrains = {
+        ...(settings.powertrains ?? {}),
+        [key]: { type: pt, fuelOnly },
+      };
+      // Legacy mirror, so a downgrade or an older code path reading these
+      // still describes the car actually on screen.
       settings.lastPowertrain = pt;
       settings.lastPowertrainFuelOnly = fuelOnly;
       void enqueue(() => saveSettings(bridge as Bridge, settings));
@@ -1422,10 +1448,16 @@ async function connectToBackend() {
     // One straight /status: the hosted proxy has no cold start (the Render
     // wake loop is gone), and the generous request timeout already covers a
     // session-cache-miss login on the proxy side.
-    const status = await client.getStatus();
+    const status = normaliseStatusDistance(
+      await client.getStatus(),
+      settings,
+      settings.selectedVehicleId,
+    );
     if (gen !== connectGen) return; // superseded or backgrounded mid-flight
     lastStatus = status;
     applyPowertrain(status);
+    syncPhoneDistanceUnit?.();
+    learnVehiclesIfUnknown();
     // The launch status almost always lands while the user is still on the
     // connecting page, which is precisely why the gate holds it until the
     // HUD is genuinely up rather than painting into a page without a band.
@@ -1488,6 +1520,16 @@ async function selectMenuItem(index: number) {
     // Same system Yes/No dialog as double-tap; cleanup stays in the
     // SYSTEM_EXIT handler so cancelling leaves a live app.
     void bridge.shutDownPageContainer(1);
+    return;
+  }
+  if (item.key === "vehicle") {
+    // Cycles to the next car on the account. Above the !client gate because
+    // choosing a car is a local settings change: the poll it triggers can
+    // fail on its own terms without the choice being refused.
+    const nextId = nextVehicleId(settings.vehicles, settings.selectedVehicleId);
+    if (!nextId) return;
+    await updateMenuInfo(formatMenuInfo(lastStatus, "Switching car…"));
+    await switchAppVehicle?.(nextId);
     return;
   }
   if (!client) {
@@ -1681,6 +1723,50 @@ let hydratePhoneForm: ((force?: boolean) => void) | null = null;
  */
 let syncPhoneLimits: (() => void) | null = null;
 
+/**
+ * Fetch the account's cars and repaint the switcher, published by
+ * `bindPhoneUi`. Called after the first successful status fetch of an account
+ * we have no car list for: that is the earliest moment we KNOW the credentials
+ * work, so it costs nothing on a wrong password and never contributes to the
+ * proxy's failed-sign-in block. It is also why the switcher appears after a
+ * plain Save — the user should not have to discover Test connection to find
+ * out their account has two cars.
+ */
+let refreshPhoneVehicles: ((persist: boolean) => Promise<void>) | null = null;
+
+/**
+ * Repaint the phone's distance-unit toggle, published by `bindPhoneUi`.
+ * Called after a status lands because the resolved unit depends on what the
+ * car reported, which is not known until then.
+ */
+let syncPhoneDistanceUnit: (() => void) | null = null;
+
+/**
+ * Switch which car the app is looking at, published by `bindPhoneUi`.
+ *
+ * Shared rather than reimplemented for the glasses: switching also clears the
+ * outgoing car's remembered limits, repaints the phone form and tabs, saves,
+ * and re-polls. A second copy of that on the glasses side would drift from
+ * this one the first time any of it changed.
+ */
+let switchAppVehicle: ((id: string) => Promise<void>) | null = null;
+
+/**
+ * Called after every successful status fetch — from the first connect and
+ * from every later poll, since first-run goes through connectToBackend and
+ * never touches pollStatus.
+ *
+ * A successful fetch is the cheapest safe moment to ask: the credentials
+ * demonstrably work, so this never fires against a wrong password and never
+ * contributes to the proxy's failed-sign-in block. Only asks when we hold no
+ * list at all — `[]` records "we asked and there is nothing to pick", which
+ * is what stops a proxy with no /vehicles endpoint being re-asked forever.
+ * Never awaited: the HUD must not wait on it.
+ */
+function learnVehiclesIfUnknown() {
+  if (!settings.vehicles) void refreshPhoneVehicles?.(true);
+}
+
 function bindPhoneUi() {
   // Fill the brand word into the static copy before anything else renders.
   applyBrand();
@@ -1690,6 +1776,12 @@ function bindPhoneUi() {
   const passwordEl = document.getElementById("acct-password") as HTMLInputElement;
   const pinEl = document.getElementById("acct-pin") as HTMLInputElement;
   const regionEl = document.getElementById("acct-region") as HTMLSelectElement;
+  // Car switcher: the tabs are what the user taps, the select is what every
+  // request-building handler reads. Lives in the Car section, not Account.
+  const vehicleEl = document.getElementById("car-vehicle") as HTMLSelectElement;
+  const vehicleFieldEl = document.getElementById("car-picker") as HTMLDivElement;
+  const carTabsEl = document.getElementById("car-tabs") as HTMLDivElement;
+  const carStatusEl = document.getElementById("car-status") as HTMLParagraphElement;
   const testBtn = document.getElementById("test-btn") as HTMLButtonElement;
   const testStatus = document.getElementById(
     "test-status",
@@ -2017,6 +2109,160 @@ function bindPhoneUi() {
    * defaults are in place) and again when the real settings arrive — see
    * `hydratePhoneForm` and the boot block.
    */
+  const distanceSegs = Array.from(
+    document.querySelectorAll<HTMLButtonElement>(".seg[data-distance]"),
+  );
+
+  /** Paint the distance toggle for whichever car is selected. Shows the unit
+   *  actually in force, whether that came from an explicit choice or was
+   *  resolved from region and what the car reported, so the control never
+   *  disagrees with the HUD beside it. */
+  function syncDistanceUnit() {
+    const unit = resolveDistanceUnit(
+      settings,
+      vehicleEl.value || undefined,
+      lastStatus?.range_unit,
+    );
+    for (const seg of distanceSegs) {
+      seg.setAttribute("aria-pressed", String(seg.dataset.distance === unit));
+    }
+  }
+  syncPhoneDistanceUnit = syncDistanceUnit;
+  switchAppVehicle = switchVehicle;
+
+  for (const seg of distanceSegs) {
+    seg.addEventListener("click", () => {
+      const unit = seg.dataset.distance as DistanceUnit;
+      const key = vehicleEl.value || "";
+      // Saves itself like the car tabs: this is a display preference with an
+      // immediate visible effect, and leaving it pending behind Save would
+      // read as the toggle not working.
+      settings = {
+        ...settings,
+        distanceUnits: { ...(settings.distanceUnits ?? {}), [key]: unit },
+      };
+      syncDistanceUnit();
+      void enqueue(() => saveSettings(bridge as Bridge, settings));
+      // Re-render from the status we already hold: converting is local, so
+      // the HUD must not wait for the next poll to agree with the toggle.
+      if (lastStatus) {
+        lastStatus = normaliseStatusDistance(
+          lastStatus,
+          settings,
+          vehicleEl.value || undefined,
+        );
+        void renderCurrent();
+      }
+    });
+  }
+
+  /** Repaint which tab reads as current. Split out because switching updates
+   *  it before the save/poll round trip — the tap must land instantly. */
+  function syncVehicleTabs() {
+    for (const tab of carTabsEl.querySelectorAll<HTMLButtonElement>(".seg")) {
+      tab.setAttribute("aria-pressed", String(tab.dataset.vehicle === vehicleEl.value));
+    }
+  }
+
+  /** Rebuild the car switcher from the cached vehicle list. Programmatic only —
+   *  assigning `.value` fires no input event, so this never marks the form
+   *  dirty. It doesn't need to: switching saves itself (see switchVehicle),
+   *  so the selected car is never part of what Save is holding. */
+  function syncVehiclePicker() {
+    const vehicles = settings.vehicles ?? [];
+    const visible = vehiclePickerVisible(vehicles);
+    vehicleFieldEl.hidden = !visible;
+    vehicleEl.textContent = "";
+    carTabsEl.textContent = "";
+    if (!visible) {
+      // Keep the value empty so credentialsFrom/formClient send no selector
+      // and the proxy falls back to the account's only car.
+      vehicleEl.value = "";
+      return;
+    }
+    for (const v of vehicles) {
+      vehicleEl.add(new Option(vehicleLabel(v), v.id));
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.className = "seg";
+      tab.dataset.vehicle = v.id;
+      tab.textContent = vehicleLabel(v);
+      tab.addEventListener("click", () => void switchVehicle(v.id));
+      carTabsEl.appendChild(tab);
+    }
+    vehicleEl.value = resolveSelectedVehicle(settings.selectedVehicleId, vehicles) ?? "";
+    syncVehicleTabs();
+    syncDistanceUnit();
+  }
+
+  /** Learn which cars the account has and repaint the switcher.
+   *
+   *  `persist` writes the result straight to storage — needed when this runs
+   *  on its own (after a poll), not when Test connection is about to save the
+   *  whole form anyway. */
+  async function refreshVehicles(probe: BackendClient, persist = false) {
+    try {
+      const { vehicles } = await probe.listVehicles();
+      settings = { ...settings, vehicles };
+      settings.selectedVehicleId = resolveSelectedVehicle(
+        vehicleEl.value || settings.selectedVehicleId,
+        vehicles,
+      );
+    } catch {
+      // Keep any list we already had: one failed fetch (a blip, or a proxy
+      // with no /vehicles endpoint) is not evidence the cars went away.
+      // Record an empty list when we had none, so a proxy that will never
+      // answer doesn't make every poll ask again forever. Test connection
+      // re-asks unconditionally, which is the way back from a wrong guess.
+      if (!settings.vehicles) settings = { ...settings, vehicles: [] };
+    }
+    syncVehiclePicker();
+    rebuildClient();
+    if (persist) await enqueue(() => saveSettings(bridge as Bridge, settings));
+  }
+  refreshPhoneVehicles = (persist: boolean) =>
+    client ? refreshVehicles(client, persist) : Promise.resolve();
+
+  /** Switch which car the app is looking at, and commit it immediately.
+   *
+   *  Deliberately NOT routed through persistForm: this writes one setting,
+   *  not the whole form, so a tab tap can never quietly persist a half-typed
+   *  password sitting in the account fields. It is also not a car command —
+   *  it changes which car we READ, so it does not breach the rule that only
+   *  explicit, separately-labelled actions ever drive the vehicle. */
+  async function switchVehicle(id: string) {
+    if (id === vehicleEl.value && id === settings.selectedVehicleId) return;
+    vehicleEl.value = id;
+    syncVehicleTabs();
+    syncDistanceUnit();
+    // The limits we sent to the car we just left say nothing about this one,
+    // so that memory goes. The powertrain does NOT: it is remembered per car
+    // (settings.powertrains), so the form repaints as the right shape
+    // immediately instead of flashing an EV layout at a petrol car while its
+    // status is still in flight.
+    settings = { ...settings, selectedVehicleId: id };
+    delete settings.chargeLimitsSent;
+    rebuildClient();
+    renderPowertrainForm();
+    syncLimitsButton();
+    const ok = await enqueue(() => saveSettings(bridge as Bridge, settings));
+    setStatus(
+      carStatusEl,
+      ok ? "Switched. Reading this car…" : "Could not save which car to use.",
+      !ok,
+    );
+    // Same branch as a Save: on the connect page there is no HUD behind us to
+    // repaint, so the connect attempt has to be restarted rather than polled
+    // into. Polling straight into a connect page is what dumped the user in a
+    // menu they never opened.
+    if (view === "connect") {
+      await connectToBackend();
+    } else {
+      await pollStatus();
+    }
+    if (ok) setStatus(carStatusEl, "");
+  }
+
   function hydrateFromSettings(force = false) {
     if (formDirty && !force) return;
     // First run: walk the user through setup. Once configured, collapse it.
@@ -2037,6 +2283,12 @@ function bindPhoneUi() {
     // Sections reflect the persisted powertrain immediately — no waiting for
     // a fetch to stop showing an EV form to a fuel car.
     renderPowertrainForm();
+    // Same for the car picker: the cached vehicle list renders it on open,
+    // so a two-car user isn't looking at a blank row until they re-test.
+    syncVehiclePicker();
+    // Separately from the picker: the distance toggle applies to single-car
+    // accounts too, and syncVehiclePicker returns early for those.
+    syncDistanceUnit();
     // A limit typed but never sent has just been re-filled from storage; the
     // button has to come back with it, still offering the send.
     syncLimitsButton();
@@ -2093,6 +2345,9 @@ function bindPhoneUi() {
       settings.kiaUsDeviceToken
         ? { device_token: settings.kiaUsDeviceToken }
         : {}),
+      // The picker's live value, not the saved one — same test-before-save
+      // contract as every other field here.
+      ...(vehicleEl.value ? { vehicle_id: vehicleEl.value } : {}),
     });
   }
 
@@ -2122,8 +2377,20 @@ function bindPhoneUi() {
         );
         return;
       }
+      // Which cars are on this account. Test connection always re-asks — it
+      // is the explicit "check my account again" action, and the way back if
+      // a car was added, sold, or a previous fetch failed. Never fatal: a
+      // failure here must not turn a working connection into an error.
+      // persistForm below writes the result, so no separate save.
+      await refreshVehicles(probe);
       try {
-        const status = await probe.getStatus();
+        // Same distance normalisation as the glasses paths, so the readout
+        // can't disagree with the HUD about which unit the car is in.
+        const status = normaliseStatusDistance(
+          await probe.getStatus(),
+          settings,
+          vehicleEl.value || undefined,
+        );
         // A successful phone-side fetch is as good as a glasses poll for
         // learning what the car is — adapt the form right away.
         applyPowertrain(status);
@@ -2136,8 +2403,10 @@ function bindPhoneUi() {
               ? `fuel ${status.fuel_level_percent}%`
               : "limited data";
         // Success proves the form's details work — persist them now rather
-        // than trusting the user to also tap Save.
-        const saved = await persistForm();
+        // than trusting the user to also tap Save. The car list in `settings`
+        // was just fetched with these same credentials, so it survives the
+        // username-change wipe (see persistForm).
+        const saved = await persistForm(false, true);
         setConnectionChip("ok");
         setTestReadout(status, Date.now());
         setStatus(
@@ -2501,7 +2770,16 @@ function bindPhoneUi() {
   // the form's credentials (enrolment paths), so skip the username-change
   // wipe — that rule exists to kill a stored token belonging to a
   // previously saved, different account.
-  async function persistForm(tokenFromForm = false): Promise<boolean> {
+  //
+  // vehiclesFromForm: same rule for the car list. Test connection fetches it
+  // with the form's credentials moments before calling this, and the FIRST
+  // successful test always looks like a username change (the saved username
+  // is still empty) — without this the auto-save would delete the list it
+  // had just fetched and hide the picker until the user tested twice.
+  async function persistForm(
+    tokenFromForm = false,
+    vehiclesFromForm = false,
+  ): Promise<boolean> {
     // Read in whatever unit is on screen; store Celsius. Clamping and the
     // 0.5°C snap live in toCanonicalC.
     const temp = toCanonicalC(parseFloat(tempEl.value), tempUnit);
@@ -2516,6 +2794,18 @@ function bindPhoneUi() {
     // Same reasoning for what we believe the car holds: a different account is
     // a different car, so "we sent it 80/90" stops meaning anything.
     if (usernameChanged) delete settings.chargeLimitsSent;
+    // A different account has a different garage; the cached list and the
+    // saved car would both be wrong (and the id would 404 on the proxy).
+    // Unless the list in hand was just fetched with these very credentials.
+    if (usernameChanged && !vehiclesFromForm) {
+      delete settings.vehicles;
+      delete settings.selectedVehicleId;
+      syncVehiclePicker();
+    }
+    // Carried, not decided, here: switching cars is its own immediate action
+    // (switchVehicle), so by the time Save runs these already agree. Save
+    // must still preserve the selection rather than dropping it.
+    const selectedVehicleId = vehicleEl.value || undefined;
     settings = {
       username: usernameEl.value.trim(),
       password: passwordEl.value,
@@ -2547,6 +2837,10 @@ function bindPhoneUi() {
       // across saves.
       lastPowertrain: settings.lastPowertrain,
       lastPowertrainFuelOnly: settings.lastPowertrainFuelOnly,
+      // The garage belongs to the account, not the form: Test connection
+      // refreshes it, a plain Save must not drop it and hide the picker.
+      ...(settings.vehicles ? { vehicles: settings.vehicles } : {}),
+      ...(selectedVehicleId ? { selectedVehicleId } : {}),
     };
     rebuildClient();
     // `settings` has just been replaced, and the send button reads it — the

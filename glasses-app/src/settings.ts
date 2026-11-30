@@ -1,5 +1,7 @@
 import type { waitForEvenAppBridge } from '@evenrealities/even_hub_sdk'
 
+import type { VehicleInfo } from './api'
+
 export type Bridge = Awaited<ReturnType<typeof waitForEvenAppBridge>>
 
 export type TempUnit = 'C' | 'F'
@@ -48,6 +50,27 @@ export interface AppSettings {
   // phone form shows the right sections on next open without a fetch.
   lastPowertrain?: string
   lastPowertrainFuelOnly?: boolean
+  // Multi-car accounts only. `selectedVehicleId` is the car every request
+  // acts on; absent means "whichever the proxy picks first", which is what
+  // single-car accounts and pre-picker builds do. `vehicles` caches the last
+  // /vehicles answer so the picker renders on open without a round trip —
+  // refreshed on every successful Test connection. Both are dropped when the
+  // username changes (different account ⇒ different cars).
+  selectedVehicleId?: string
+  vehicles?: VehicleInfo[]
+  // Display distance unit, keyed by vehicle id ("" = the car used when no
+  // selector is sent). Per-car because two cars on one account genuinely
+  // report different units, and the user may not want either of them. Absent
+  // means "never chosen" and is resolved from region + what the car said —
+  // see resolveDistanceUnit.
+  distanceUnits?: Record<string, DistanceUnit>
+  // What each car turned out to be, keyed by vehicle id ("" = the no-selector
+  // car). Per-car so switching shows the right form instantly from cache: a
+  // single account-wide value meant an EV's layout lingered on a petrol car
+  // until the next poll landed, which is how a tester ended up looking at
+  // charge limits on a car that cannot plug in. Supersedes lastPowertrain*,
+  // which stays only to keep pre-multi-car installs correct on their one car.
+  powertrains?: Record<string, { type: string; fuelOnly: boolean }>
 }
 
 export const REGIONS: { code: number; label: string }[] = [
@@ -284,4 +307,183 @@ export function chargeLimitsRelevant(
   if (powertrain === 'HEV' || powertrain === 'ICE') return false
   if (powertrain != null) return !fuelOnly
   return true
+}
+
+// -- Multi-car ---------------------------------------------------------------
+
+/** Label for the car picker. Falls back through the fields the upstream may
+ *  leave blank; the id is a last resort so an entry is never a blank row. */
+export function vehicleLabel(v: VehicleInfo): string {
+  const name = v.name?.trim()
+  const model = v.model?.trim()
+  if (name && model && name !== model) return `${name} (${model})`
+  return vehicleShortLabel(v)
+}
+
+/** Just the car's name, for places with no room for the model too — the
+ *  glasses menu is 238px wide and the prefix already spends most of it. */
+export function vehicleShortLabel(v: VehicleInfo): string {
+  return v.name?.trim() || v.model?.trim() || v.id
+}
+
+/** The car a "switch car" action should move to, cycling through the list.
+ *
+ *  Undefined when there is nothing to switch to, which is what keeps the
+ *  glasses menu item off single-car accounts entirely.
+ */
+export function nextVehicleId(
+  vehicles: VehicleInfo[] | undefined,
+  currentId: string | undefined,
+): string | undefined {
+  if (!vehicles || vehicles.length < 2) return undefined
+  const i = vehicles.findIndex((v) => v.id === currentId)
+  // No selection, or one that is no longer on the account: the proxy is
+  // showing the FIRST car, so next is the second. A switch that left you
+  // looking at the same car would read as the button not working.
+  return i < 0 ? vehicles[1].id : vehicles[(i + 1) % vehicles.length].id
+}
+
+/** Show the picker only when there is a choice to make. One car (or a proxy
+ *  too old to answer /vehicles) means the row is noise. */
+export function vehiclePickerVisible(vehicles: VehicleInfo[] | undefined): boolean {
+  return (vehicles?.length ?? 0) >= 2
+}
+
+/** The selection to store given the cars actually on the account. A saved id
+ *  that is no longer listed (car sold, account changed) is dropped rather
+ *  than sent — the proxy would 404 it. Single-car accounts store nothing, so
+ *  they keep behaving exactly as they did before the picker existed. */
+export function resolveSelectedVehicle(
+  saved: string | undefined,
+  vehicles: VehicleInfo[] | undefined,
+): string | undefined {
+  if (!vehicles || vehicles.length < 2) return undefined
+  if (saved && vehicles.some((v) => v.id === saved)) return saved
+  // Pin the default explicitly: "first in the list" is upstream ordering,
+  // which is not guaranteed stable between logins, so leaving it unset risks
+  // silently switching cars on the user.
+  return vehicles[0].id
+}
+
+// -- Distance units ----------------------------------------------------------
+//
+// Two cars on ONE account can report DIFFERENT distance units. A US tester's
+// EV reported miles and his petrol car kilometres, so the HUD changed units
+// when he switched cars. The unit is read per-vehicle from whichever range
+// field that car populates (see the proxy's `range_unit`), and nothing
+// upstream forces them to agree.
+//
+// So the app picks a display unit and converts into it, rather than printing
+// whatever each car happened to say. Same shape as the temperature settings
+// above: canonical data in, display preference on top.
+
+export type DistanceUnit = "mi" | "km";
+
+const MI_PER_KM = 0.621371;
+
+/** The unit a region settles on its own, or undefined where it cannot.
+ *
+ *  Region 1 is "Europe" and holds both the UK (miles) and metric Europe, so
+ *  it decides nothing — which is exactly why the car has to be asked there.
+ */
+const REGION_DISTANCE_UNIT: Record<number, DistanceUnit> = {
+  2: "km", // Canada
+  3: "mi", // USA
+  5: "km", // Australia
+};
+
+/** Which unit to SHOW for a given car.
+ *
+ *  An explicit per-car choice always wins. Failing that the region decides
+ *  where it can: a US account gets miles even though its cars disagree with
+ *  each other, which is the whole reason this exists. Only ambiguous regions
+ *  fall through to what the car reported, because there the car is the better
+ *  witness — a UK account genuinely reports miles and region 1 cannot tell it
+ *  apart from metric Europe.
+ *
+ *  Known gap: two cars on ONE European account that report different units
+ *  still display differently until the user taps the toggle. Region cannot
+ *  break that tie and guessing would silently mislabel a UK user's miles.
+ */
+export function resolveDistanceUnit(
+  s: AppSettings,
+  vehicleId: string | undefined,
+  reported: string | null | undefined,
+): DistanceUnit {
+  const explicit = s.distanceUnits?.[vehicleId ?? ""];
+  if (explicit === "mi" || explicit === "km") return explicit;
+  const byRegion = REGION_DISTANCE_UNIT[s.region];
+  if (byRegion) return byRegion;
+  return reported === "mi" ? "mi" : "km";
+}
+
+/** Convert a distance between units, rounded to whole units (the HUD has no
+ *  room for decimals and the car's own precision does not justify them).
+ *
+ *  An unknown source unit converts NOTHING: relabelling a number whose unit
+ *  we never learned would turn "no information" into a confident wrong
+ *  answer. Callers keep the value and the absent label as-is.
+ */
+export function convertDistance(
+  value: number,
+  from: string | null | undefined,
+  to: DistanceUnit,
+): number {
+  if (from !== "mi" && from !== "km") return value;
+  if (from === to) return value;
+  return Math.round(to === "mi" ? value * MI_PER_KM : value / MI_PER_KM);
+}
+
+/** Rewrite a status so every distance in it is in the user's display unit.
+ *
+ *  Done once, where the status enters the app, rather than in each renderer:
+ *  the HUD, the menu and the car finder all read these fields, and a unit
+ *  conversion applied in three places is a unit conversion missed in one.
+ *
+ *  `range_unit` covers range_value, fuel_range and total_range together (the
+ *  proxy derives one unit per response), so they convert as a set. A status
+ *  whose unit we never learned is returned untouched.
+ */
+export function normaliseStatusDistance<
+  T extends {
+    range_unit?: string | null;
+    range_value?: number | null;
+    fuel_range?: number | null;
+    total_range?: number | null;
+  },
+>(status: T, s: AppSettings, vehicleId: string | undefined): T {
+  const from = status.range_unit;
+  if (from !== "mi" && from !== "km") return status;
+  const to = resolveDistanceUnit(s, vehicleId, from);
+  if (from === to) return status;
+  const conv = (v: number | null | undefined) =>
+    v == null ? v : convertDistance(v, from, to);
+  return {
+    ...status,
+    range_unit: to,
+    range_value: conv(status.range_value),
+    fuel_range: conv(status.fuel_range),
+    total_range: conv(status.total_range),
+  };
+}
+
+/** What we last learned about a given car, for rendering the form before any
+ *  status arrives.
+ *
+ *  Falls back to the pre-multi-car single-car fields ONLY when there is no
+ *  selector: on a multi-car account those fields describe whichever car was
+ *  looked at last, so applying them to a different car is exactly the bug
+ *  this replaced. An unknown car returns nothing and the form stays
+ *  permissive until its first status.
+ */
+export function powertrainFor(
+  s: AppSettings,
+  vehicleId: string | undefined,
+): { type: string | undefined; fuelOnly: boolean | undefined } {
+  const per = s.powertrains?.[vehicleId ?? ""];
+  if (per) return { type: per.type, fuelOnly: per.fuelOnly };
+  if (!vehicleId) {
+    return { type: s.lastPowertrain, fuelOnly: s.lastPowertrainFuelOnly };
+  }
+  return { type: undefined, fuelOnly: undefined };
 }
